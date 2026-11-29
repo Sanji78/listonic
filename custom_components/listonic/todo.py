@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from homeassistant.components.todo import (
@@ -181,6 +182,34 @@ async def update_entities(hass: HomeAssistant, entry: ConfigEntry, async_add_ent
     if new_entities:
         async_add_entities(new_entities)
 
+def _quantity(item: dict[str, Any]) -> str:
+    """Listonic amount + unit as one text, e.g. "4" or "2 kg" (shown as the HA item description)."""
+    amount = item.get("Amount", item.get("amount"))
+    unit = item.get("Unit", item.get("unit"))
+    return " ".join(str(v).strip() for v in (amount, unit) if v not in (None, "", 0, "0"))
+
+
+def _split_quantity(text: str | None) -> tuple[str, str]:
+    """HA description -> (amount, unit): "2 kg" -> ("2", "kg"), "4" -> ("4", ""), "" -> ("", "")."""
+    parts = (text or "").strip().split(maxsplit=1)
+    return (parts[0] if parts else "", parts[1] if len(parts) > 1 else "")
+
+
+# "2 szt. papier", "2x mleko", "2× mleko", "1,5 kg mąki", "3 masło" -> amount, unit, name
+_LEADING_QUANTITY = re.compile(
+    r"^\s*(?P<amount>\d+(?:[.,]\d+)?)\s*(?:[x×]\s*|(?P<unit>szt|kg|dag|g|ml|l|op|opak|but|puszk[ia]|paczk[ia])\.?\s+|\s+)(?P<name>\S.*)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_summary(summary: str) -> tuple[str, str, str]:
+    """Text typed into the HA add field -> (name, amount, unit); no leading number = name only."""
+    m = _LEADING_QUANTITY.match(summary or "")
+    if not m:
+        return (summary, "", "")
+    return (m["name"].strip(), m["amount"].replace(",", "."), (m["unit"] or "").lower())
+
+
 class ListonicTodoEntity(CoordinatorEntity, TodoListEntity):
     """A Listonic shopping list as a Home Assistant todo list."""
 
@@ -189,6 +218,7 @@ class ListonicTodoEntity(CoordinatorEntity, TodoListEntity):
         TodoListEntityFeature.CREATE_TODO_ITEM
         | TodoListEntityFeature.UPDATE_TODO_ITEM
         | TodoListEntityFeature.DELETE_TODO_ITEM
+        | TodoListEntityFeature.SET_DESCRIPTION_ON_ITEM
     )
 
     def __init__(self, coordinator: DataUpdateCoordinator, client, list_data: dict[str, Any]):
@@ -218,10 +248,12 @@ class ListonicTodoEntity(CoordinatorEntity, TodoListEntity):
         items_data = self.coordinator.data.get("items", {}).get(self._list_id, [])
         todo_items: list[TodoItem] = []
         for item in items_data:
+            quantity = _quantity(item)
             todo_items.append(
                 TodoItem(
                     uid=str(item["Id"]),
                     summary=item.get("Name", "Unnamed"),
+                    description=quantity or None,
                     status=TodoItemStatus.COMPLETED if item.get("Checked") else TodoItemStatus.NEEDS_ACTION,
                 )
             )
@@ -230,7 +262,12 @@ class ListonicTodoEntity(CoordinatorEntity, TodoListEntity):
     async def async_create_todo_item(self, item: TodoItem) -> None:
         """Add a new item to the list."""
         try:
-            await self.client.add_item(self._list_id, item.summary)
+            name, amount, unit = item.summary, "", ""
+            if item.description:
+                amount, unit = _split_quantity(item.description)
+            else:
+                name, amount, unit = _parse_summary(item.summary)
+            await self.client.add_item(self._list_id, name, amount or None, unit or None)
             # Refresh coordinator to get latest data
             await self.coordinator.async_request_refresh()
         except Exception as err:
@@ -253,13 +290,26 @@ class ListonicTodoEntity(CoordinatorEntity, TodoListEntity):
             if item.summary:
                 name = item.summary
 
+            # Quantity (HA description): send it only when it differs from Listonic,
+            # so a plain check / rename never touches the amount
+            amount: str | None = None
+            unit: str | None = None
+            current = next(
+                (i for i in self.coordinator.data.get("items", {}).get(self._list_id, []) if str(i["Id"]) == item.uid),
+                None,
+            )
+            if current is not None and (item.description or "").strip() != _quantity(current):
+                amount, unit = _split_quantity(item.description)
+
             # Call the API only if there is something to update
-            if checked is not None or name is not None:
+            if checked is not None or name is not None or amount is not None:
                 await self.client.update_item(
                     self._list_id,
                     int(item.uid),
                     checked=checked,
                     name=name,
+                    amount=amount,
+                    unit=unit,
                 )
 
             # Refresh coordinator to get latest data
