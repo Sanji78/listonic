@@ -314,8 +314,19 @@ class ListonicClient:
                     return {}
                     
     @_retry_on_401
-    async def update_item(self, list_id: str, item_id: int, checked: bool | None = None, name: str | None = None):
-        """Update (check/uncheck or rename) a Listonic item."""
+    async def update_item(
+        self,
+        list_id: str,
+        item_id: int,
+        checked: bool | None = None,
+        name: str | None = None,
+        amount: str | None = None,
+        unit: str | None = None,
+    ):
+        """Update (check/uncheck, rename, change quantity) a Listonic item.
+
+        amount / unit: None = leave unchanged, "" = clear.
+        """
         try:
             headers = await self._auth_headers()
             payload: dict[str, object] = {}
@@ -325,6 +336,12 @@ class ListonicClient:
             if name is not None:
                 payload["Name"] = name
                 _LOGGER.debug("Updating item %s in list %s: name=%s", item_id, list_id, name)
+            if amount is not None:
+                payload["Amount"] = amount
+            if unit is not None:
+                payload["Unit"] = unit
+            if amount is not None or unit is not None:
+                _LOGGER.debug("Updating item %s in list %s: amount=%s unit=%s", item_id, list_id, amount, unit)
 
             url = f"https://api.listonic.com/api/lists/{list_id}/items/{item_id}"
 
